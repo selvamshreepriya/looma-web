@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import './App.css';
 
-const API_URL = 'https://looma-api-5zqu.onrender.com/predict';
+const API_URL = 'https://looma-api-1.onrender.com/predict';
 const HISTORY_KEY = 'looma_history';
 
 type PredictionResult = {
