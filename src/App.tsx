@@ -1,13 +1,15 @@
-import { useState } from 'react';
+
+import { useEffect, useState, type ChangeEvent } from 'react';
 import './App.css';
 
 const API_URL = 'https://looma-api-1.onrender.com/predict';
 const HISTORY_KEY = 'looma_history';
+const MAX_IMAGE_SIZE = 10 * 1024 * 1024;
 
 type PredictionResult = {
   fabric_type: string;
   confidence: number;
-  all_predictions?: unknown;
+  all_predictions?: Record<string, number> | unknown;
 };
 
 type HistoryItem = {
@@ -31,7 +33,7 @@ const saveHistory = (items: HistoryItem[]) => {
   try {
     localStorage.setItem(HISTORY_KEY, JSON.stringify(items));
   } catch {
-    // storage unavailable, ignore
+    // Browser storage may be unavailable.
   }
 };
 
@@ -90,8 +92,10 @@ const careTips: Record<string, string> = {
     'Wash cold or warm on a gentle cycle, air dry if possible, and iron while slightly damp.',
   Polyester:
     'Machine wash cold or warm, tumble dry on low heat, and avoid high-heat ironing.',
-  Silk: 'Hand wash cold or dry clean, use a mild detergent, and never wring or tumble dry.',
-  Wool: 'Hand wash cold or use a wool cycle, dry flat, and avoid hot water to prevent felting.',
+  Silk:
+    'Hand wash cold or dry clean, use a mild detergent, and never wring or tumble dry.',
+  Wool:
+    'Hand wash cold or use a wool cycle, dry flat, and avoid hot water to prevent felting.',
 };
 
 const suitabilityMap: Record<string, Record<string, string>> = {
@@ -147,9 +151,19 @@ function App() {
   const [activeNav, setActiveNav] = useState('dashboard');
   const [history, setHistory] = useState<HistoryItem[]>(loadHistory);
 
+  useEffect(() => {
+    return () => {
+      if (image) {
+        URL.revokeObjectURL(image);
+      }
+    };
+  }, [image]);
+
   const goTo = (id: string) => {
     setActiveNav(id);
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
+    document.getElementById(id)?.scrollIntoView({
+      behavior: 'smooth',
+    });
   };
 
   const qualityChecks = [
@@ -165,52 +179,62 @@ function App() {
     'Best Use & Value',
   ];
 
-  const qualityScore = submitted
-    ? [
-        fabricDetails.fabricType,
-        fabricDetails.gsm,
-        fabricDetails.composition,
-        fabricDetails.intendedUse,
-        fabricDetails.color,
-      ].filter(Boolean).length * 2
-    : 0;
+  const qualityScore = [
+    fabricDetails.fabricType,
+    fabricDetails.gsm,
+    fabricDetails.composition,
+    fabricDetails.intendedUse,
+    fabricDetails.color,
+  ].filter((value) => value.trim() !== '').length * 2;
 
   const updateField = (field: string, value: string) => {
-    setFabricDetails({
-      ...fabricDetails,
+    setFabricDetails((prev) => ({
+      ...prev,
       [field]: value,
-    });
+    }));
     setSubmitted(false);
   };
 
   const handleSubmit = () => {
-    if (
-      !fabricDetails.fabricType ||
-      !fabricDetails.gsm ||
-      !fabricDetails.composition ||
-      !fabricDetails.intendedUse ||
-      !fabricDetails.color
-    ) {
-      alert('Please fill in all fabric details.');
+    const { fabricType, gsm, composition, intendedUse, color } =
+      fabricDetails;
+
+    if (!fabricType || !gsm || !composition.trim() || !intendedUse || !color.trim()) {
+      alert('Please fill in all five fabric details.');
+      return;
+    }
+
+    const gsmValue = Number(gsm);
+
+    if (!Number.isFinite(gsmValue) || gsmValue < 1 || gsmValue > 1000) {
+      alert('Please enter a valid GSM value between 1 and 1000.');
       return;
     }
 
     setSubmitted(true);
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
 
-    if (file && file.type.startsWith('image/')) {
-      if (image) {
-        URL.revokeObjectURL(image);
-      }
+    if (!file) return;
 
-      setSelectedFile(file);
-      setImage(URL.createObjectURL(file));
-      setPrediction(null);
-      setAnalysisError('');
+    if (!['image/jpeg', 'image/png'].includes(file.type)) {
+      setAnalysisError('Please upload a JPG or PNG image.');
+      e.target.value = '';
+      return;
     }
+
+    if (file.size > MAX_IMAGE_SIZE) {
+      setAnalysisError('Image size must be 10 MB or less.');
+      e.target.value = '';
+      return;
+    }
+
+    setSelectedFile(file);
+    setImage(URL.createObjectURL(file));
+    setPrediction(null);
+    setAnalysisError('');
   };
 
   const handleAnalyze = async () => {
@@ -229,28 +253,50 @@ function App() {
 
       const response = await fetch(API_URL, {
         method: 'POST',
-        headers: {
-          'ngrok-skip-browser-warning': 'true',
-        },
         body: formData,
       });
 
       if (!response.ok) {
-        throw new Error(`Analysis failed. Server returned ${response.status}.`);
+        let message = `Analysis failed. Server returned ${response.status}.`;
+
+        try {
+          const errorData = await response.json();
+          if (errorData.detail) {
+            message = String(errorData.detail);
+          }
+        } catch {
+          // Keep the default error message.
+        }
+
+        throw new Error(message);
       }
 
       const result: PredictionResult = await response.json();
 
-      setPrediction(result);
+      if (
+        !result.fabric_type ||
+        typeof result.confidence !== 'number' ||
+        !Number.isFinite(result.confidence)
+      ) {
+        throw new Error('The AI server returned an invalid prediction.');
+      }
 
-      const conf =
-        result.confidence <= 1 ? result.confidence * 100 : result.confidence;
+      const confidence =
+        result.confidence <= 1
+          ? result.confidence * 100
+          : result.confidence;
+
+      if (confidence < 0 || confidence > 100) {
+        throw new Error('The AI server returned an invalid confidence score.');
+      }
+
+      setPrediction(result);
 
       const newItem: HistoryItem = {
         id: Date.now(),
         fileName: selectedFile.name,
         fabric: result.fabric_type,
-        confidence: conf,
+        confidence,
         date: new Date().toLocaleString(),
       };
 
@@ -263,9 +309,11 @@ function App() {
       console.error('Fabric analysis error:', error);
 
       setAnalysisError(
-        error instanceof Error
-          ? error.message
-          : 'Unable to connect to the AI model. Please try again.'
+        error instanceof TypeError
+          ? 'Unable to connect to the AI server. Please check your internet connection and try again.'
+          : error instanceof Error
+            ? error.message
+            : 'Unable to analyse the fabric. Please try again.'
       );
     } finally {
       setAnalyzing(false);
@@ -273,6 +321,10 @@ function App() {
   };
 
   const clearHistory = () => {
+    if (!window.confirm('Are you sure you want to clear your analysis history?')) {
+      return;
+    }
+
     setHistory([]);
     saveHistory([]);
   };
@@ -298,16 +350,16 @@ function App() {
           status: 'Provided',
         };
       }
+
       if (prediction) {
         return {
-          text: `${
-            prediction.fabric_type
-          } (AI prediction, ${confidencePercentage.toFixed(0)}% confidence)`,
+          text: `${prediction.fabric_type} (AI prediction, ${confidencePercentage.toFixed(0)}% confidence)`,
           status: 'AI estimate',
         };
       }
+
       return {
-        text: 'Run the AI analysis or submit fabric details',
+        text: 'Run AI analysis or submit fabric details',
         status: 'Not tested',
       };
     }
@@ -331,7 +383,10 @@ function App() {
     }
 
     if (typicalNotes) {
-      return { text: typicalNotes[index - 3], status: 'Typical' };
+      return {
+        text: typicalNotes[index - 3],
+        status: 'Typical',
+      };
     }
 
     return {
@@ -344,20 +399,22 @@ function App() {
     submitted && !!fabricKnowledge[fabricDetails.fabricType];
 
   const gsmNumber = Number(fabricDetails.gsm);
+
   const weightClass =
     !submitted || !gsmNumber
       ? ''
       : gsmNumber < 120
-      ? 'lightweight'
-      : gsmNumber <= 250
-      ? 'medium-weight'
-      : 'heavyweight';
+        ? 'lightweight'
+        : gsmNumber <= 250
+          ? 'medium-weight'
+          : 'heavyweight';
 
   const suitability = submitted
     ? suitabilityMap[activeFabric]?.[fabricDetails.intendedUse]
     : undefined;
 
-  const lowConfidence = prediction !== null && confidencePercentage < 60;
+  const lowConfidence =
+    prediction !== null && confidencePercentage < 60;
 
   const mismatch =
     submitted &&
@@ -373,37 +430,47 @@ function App() {
 
         <nav>
           <a
+            href="#dashboard"
             className={activeNav === 'dashboard' ? 'active' : ''}
             onClick={() => goTo('dashboard')}
           >
             Dashboard
           </a>
+
           <a
+            href="#analysis"
             className={activeNav === 'analysis' ? 'active' : ''}
             onClick={() => goTo('analysis')}
           >
             Fabric Analysis
           </a>
+
           <a
+            href="#ten-check"
             className={activeNav === 'ten-check' ? 'active' : ''}
             onClick={() => goTo('ten-check')}
           >
             Ten-Check Evaluation
           </a>
+
           <a
+            href="#recommendations"
             className={activeNav === 'recommendations' ? 'active' : ''}
             onClick={() => goTo('recommendations')}
           >
             Recommendations
           </a>
+
           <a
+            href="#history"
             className={activeNav === 'history' ? 'active' : ''}
             onClick={() => goTo('history')}
           >
             Analysis History
           </a>
+
           <a
-            className={activeNav === 'profile' ? 'active' : ''}
+            href="#dashboard"
             onClick={() => goTo('dashboard')}
           >
             Profile
@@ -422,7 +489,9 @@ function App() {
 
         <section className="welcome">
           <h2>Discover the quality of your fabric</h2>
-          <p>Upload a fabric image and start your fabric analysis.</p>
+          <p>
+            Upload a fabric image and start your fabric analysis.
+          </p>
         </section>
 
         <section className="content" id="analysis">
@@ -432,18 +501,19 @@ function App() {
           <label className="upload">
             <span>📷</span>
             <strong>Choose Fabric Image</strong>
-            <small>Upload JPG, PNG or JPEG</small>
+            <small>Upload JPG or PNG (maximum 10 MB)</small>
 
             <input
               type="file"
-              accept="image/png,image/jpeg,image/jpg"
+              accept="image/png,image/jpeg"
               onChange={handleImageUpload}
             />
           </label>
 
           {image && (
             <div className="preview">
-              <img src={image} alt="Uploaded fabric" />
+              <img src={image} alt="Uploaded fabric preview" />
+
               <p>Fabric image uploaded successfully!</p>
 
               <button
@@ -451,31 +521,43 @@ function App() {
                 onClick={handleAnalyze}
                 disabled={analyzing}
               >
-                {analyzing ? 'Analyzing Fabric...' : 'Analyze Fabric Image'}
+                {analyzing
+                  ? 'Analyzing Fabric...'
+                  : 'Analyze Fabric Image'}
               </button>
             </div>
           )}
 
-          {analysisError && <p className="error-message">{analysisError}</p>}
+          {analysisError && (
+            <p className="error-message" role="alert">
+              {analysisError}
+            </p>
+          )}
 
           {prediction && (
-            <div className="prediction-result">
+            <div className="prediction-result" aria-live="polite">
               <h2>AI Fabric Analysis Result</h2>
 
               <h3>Predicted Fabric: {prediction.fabric_type}</h3>
 
-              <p>Model Confidence: {confidencePercentage.toFixed(2)}%</p>
+              <p>
+                Model Confidence: {confidencePercentage.toFixed(2)}%
+              </p>
 
               <p>
-                This is an AI image-classification result, not laboratory
-                confirmation of the fabric composition.
+                This is an AI image-classification result, not
+                laboratory confirmation of fabric composition.
               </p>
 
               {prediction.all_predictions !== undefined && (
                 <details>
                   <summary>View all category predictions</summary>
                   <pre>
-                    {JSON.stringify(prediction.all_predictions, null, 2)}
+                    {JSON.stringify(
+                      prediction.all_predictions,
+                      null,
+                      2
+                    )}
                   </pre>
                 </details>
               )}
@@ -492,7 +574,9 @@ function App() {
               Fabric Type
               <select
                 value={fabricDetails.fabricType}
-                onChange={(e) => updateField('fabricType', e.target.value)}
+                onChange={(e) =>
+                  updateField('fabricType', e.target.value)
+                }
               >
                 <option value="">Select fabric type</option>
                 <option>Cotton</option>
@@ -508,9 +592,14 @@ function App() {
               GSM (grams per square metre)
               <input
                 type="number"
+                min="1"
+                max="1000"
+                step="1"
                 placeholder="Enter GSM"
                 value={fabricDetails.gsm}
-                onChange={(e) => updateField('gsm', e.target.value)}
+                onChange={(e) =>
+                  updateField('gsm', e.target.value)
+                }
               />
             </label>
 
@@ -520,7 +609,9 @@ function App() {
                 type="text"
                 placeholder="Example: 100% Cotton"
                 value={fabricDetails.composition}
-                onChange={(e) => updateField('composition', e.target.value)}
+                onChange={(e) =>
+                  updateField('composition', e.target.value)
+                }
               />
             </label>
 
@@ -528,7 +619,9 @@ function App() {
               Intended Use
               <select
                 value={fabricDetails.intendedUse}
-                onChange={(e) => updateField('intendedUse', e.target.value)}
+                onChange={(e) =>
+                  updateField('intendedUse', e.target.value)
+                }
               >
                 <option value="">Select intended use</option>
                 <option>Daily Wear</option>
@@ -545,12 +638,17 @@ function App() {
                 type="text"
                 placeholder="Enter fabric color"
                 value={fabricDetails.color}
-                onChange={(e) => updateField('color', e.target.value)}
+                onChange={(e) =>
+                  updateField('color', e.target.value)
+                }
               />
             </label>
           </div>
 
-          <button className="submit-btn" onClick={handleSubmit}>
+          <button
+            className="submit-btn"
+            onClick={handleSubmit}
+          >
             Submit Fabric Details
           </button>
 
@@ -564,31 +662,37 @@ function App() {
         <section className="checks" id="ten-check">
           <div className="score-card">
             <h3>Fabric Information Completeness Score</h3>
+
             <h1>{qualityScore}/10</h1>
+
             <p>
-              {submitted
-                ? 'All five required fabric details have been provided.'
-                : 'Submit all five fabric details to calculate the score.'}
+              {qualityScore === 10
+                ? 'All five fabric details have been provided.'
+                : `${qualityScore / 2} of 5 fabric details completed.`}
             </p>
           </div>
 
           <h2>Ten-Check Fabric Quality Evaluation</h2>
-          <p>These are the ten parameters used to assess fabric quality.</p>
+
+          <p>
+            These are the ten parameters used to assess fabric quality.
+          </p>
 
           <p className="note">
-            Items marked "Typical" are general properties of the fabric type,
-            not measurements of your sample.
+            Items marked "Typical" are general properties of the
+            fabric type, not measurements of your sample.
           </p>
 
           <div className="check-grid">
             {qualityChecks.map((item, index) => {
               const check = getCheck(index);
+
               const badgeClass =
                 check.status === 'Provided'
                   ? 'completed'
                   : check.status === 'Not tested'
-                  ? 'pending'
-                  : 'typical';
+                    ? 'pending'
+                    : 'typical';
 
               return (
                 <div className="check" key={index}>
@@ -596,10 +700,13 @@ function App() {
                     <strong>
                       {index + 1}. {item}
                     </strong>
+
                     <p>{check.text}</p>
                   </div>
 
-                  <span className={badgeClass}>{check.status}</span>
+                  <span className={badgeClass}>
+                    {check.status}
+                  </span>
                 </div>
               );
             })}
@@ -611,43 +718,48 @@ function App() {
 
           {!activeFabric ? (
             <p>
-              Run the AI analysis or submit your fabric details to view
+              Run AI analysis or submit your fabric details to view
               recommendations.
             </p>
           ) : (
             <div className="report">
               <p>
                 <strong>Fabric considered:</strong> {activeFabric}{' '}
-                {usingUserType ? '(entered by user)' : '(AI prediction)'}
+                {usingUserType
+                  ? '(entered by user)'
+                  : '(AI prediction)'}
               </p>
 
               {lowConfidence && !usingUserType && (
                 <p className="warning-message">
-                  The AI is not very confident (
-                  {confidencePercentage.toFixed(0)}%). This fabric may be a
-                  blend or a type the model has not learned. Please confirm the
-                  fabric type yourself.
+                  The AI confidence is relatively low (
+                  {confidencePercentage.toFixed(0)}%). Please
+                  independently confirm the fabric type.
                 </p>
               )}
 
               {mismatch && (
                 <p className="warning-message">
-                  The AI predicted {prediction?.fabric_type}, but you entered{' '}
-                  {fabricDetails.fabricType}. Your entry is being used.
+                  The AI predicted {prediction?.fabric_type}, but
+                  you entered {fabricDetails.fabricType}. Your
+                  entered fabric type is being used for the
+                  recommendations.
                 </p>
               )}
 
               {suitability && (
                 <p>
-                  <strong>Suitability for {fabricDetails.intendedUse}:</strong>{' '}
+                  <strong>
+                    Suitability for {fabricDetails.intendedUse}:
+                  </strong>{' '}
                   {suitability}
                 </p>
               )}
 
               {weightClass && (
                 <p>
-                  <strong>Weight:</strong> {fabricDetails.gsm} GSM suggests a{' '}
-                  {weightClass} fabric.
+                  <strong>Weight:</strong> {fabricDetails.gsm} GSM
+                  suggests a {weightClass} fabric.
                 </p>
               )}
 
@@ -664,8 +776,9 @@ function App() {
               )}
 
               <p className="note">
-                These are general guidelines for the fabric type. Physical
-                testing is needed to confirm the quality of your sample.
+                These are general guidelines for the fabric type.
+                Physical testing is needed to confirm the quality
+                of your sample.
               </p>
             </div>
           )}
@@ -673,6 +786,7 @@ function App() {
 
         <section className="content" id="history">
           <h2>Analysis History</h2>
+
           <p>Your last analyses are saved in this browser.</p>
 
           {history.length === 0 ? (
@@ -688,6 +802,7 @@ function App() {
                     <span className="typical">
                       {item.confidence.toFixed(1)}%
                     </span>
+
                     <p>
                       {item.fileName} · {item.date}
                     </p>
@@ -695,7 +810,10 @@ function App() {
                 </div>
               ))}
 
-              <button className="clear-btn" onClick={clearHistory}>
+              <button
+                className="clear-btn"
+                onClick={clearHistory}
+              >
                 Clear History
               </button>
             </>
@@ -703,9 +821,9 @@ function App() {
         </section>
 
         <p className="note">
-          Note: The information score measures form completeness, not actual
-          fabric quality. AI image predictions are preliminary and do not
-          replace physical fabric testing.
+          Note: The information score measures form completeness,
+          not actual fabric quality. AI predictions are preliminary
+          and do not replace physical fabric testing.
         </p>
       </main>
     </div>
